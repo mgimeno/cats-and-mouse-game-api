@@ -53,6 +53,91 @@ commands:
           paths:
             - ~/.nuget/packages
 
+  # The same in every project that deploys to the Pi, as is the context it reads its settings from.
+  connect-to-pi:
+    description: >
+      Joins the private network the Pi is on, through Tailscale, and sets up `ssh pi`: the Pi takes
+      no connection from the internet.
+      There is no Tailscale secret. The job proves what it is with a token CircleCI signs for it,
+      and Tailscale only accepts one from a job that runs from main with the `pi-deploy` context.
+      What the job gets is a node that reaches the Pi's SSH port and nothing else, and that is
+      removed with `leave-tailnet`.
+      Tailscale's own log and status describe that network, and anyone can read the output of a
+      public project's jobs: neither is ever printed.
+    steps:
+      # The version and its checksum are pinned in the context: a changed download stops the job.
+      - run:
+          name: Install Tailscale
+          command: |
+            : "${TAILSCALE_VERSION:?not set: this job needs the pi-deploy context}"
+            release="tailscale_${TAILSCALE_VERSION}_arm64"
+            mkdir -p ~/tailscale
+            cd ~/tailscale
+            curl -fsSL --retry 3 --max-time 120 -o tailscale.tgz "https://pkgs.tailscale.com/stable/$release.tgz"
+            echo "$TAILSCALE_SHA256_ARM64  tailscale.tgz" | sha256sum --check --quiet
+            tar -xzf tailscale.tgz --strip-components=1 "$release/tailscale" "$release/tailscaled"
+      # In user space, as the job's own user: it needs no network device and no root.
+      - run:
+          name: Start Tailscale
+          background: true
+          command: |
+            ~/tailscale/tailscaled --tun=userspace-networking --state=mem: --no-logs-no-support \
+              --socket="$HOME/tailscale/tailscaled.sock" > ~/tailscale/tailscaled.log 2>&1
+      - run:
+          name: Join the tailnet
+          command: |
+            for _ in $(seq 1 100); do
+              [ ! -S ~/tailscale/tailscaled.sock ] || break
+              sleep 0.1
+            done
+            (umask 077 && circleci run oidc get --v3 --aud "api.tailscale.com/$TS_CLIENT_ID" > ~/tailscale/oidc-token)
+            ~/tailscale/tailscale --socket="$HOME/tailscale/tailscaled.sock" up \
+              --client-id="$TS_CLIENT_ID?ephemeral=true&preauthorized=true" \
+              --id-token="file:$HOME/tailscale/oidc-token" \
+              --auth-exchange-attempts=3 \
+              --advertise-tags=tag:ci \
+              --accept-routes \
+              --hostname="circleci-<< pipeline.parameters.project-folder >>" \
+              --timeout=60s
+            rm ~/tailscale/oidc-token
+      # Connects once, so that a network problem fails here, before anything is sent. The calls of a
+      # later step then share one connection, opened by the first of them: each would otherwise pay
+      # its own key exchange and authentication round trips. The Pi's host key is pinned, never asked
+      # for over the network, so nothing else can answer in its place.
+      - run:
+          name: Connect to the Pi
+          command: |
+            umask 077
+            mkdir -p ~/.ssh
+            printf '%s' "$SSH_PRIVATE_KEY_BASE64" | base64 --decode > ~/.ssh/pi-deploy
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+            printf '%s\n' \
+              'Host pi' \
+              "  HostName $SSH_HOST" \
+              "  Port $SSH_PORT" \
+              "  User $SSH_USER" \
+              '  IdentityFile ~/.ssh/pi-deploy' \
+              '  IdentitiesOnly yes' \
+              '  BatchMode yes' \
+              '  StrictHostKeyChecking yes' \
+              "  ProxyCommand $HOME/tailscale/tailscale --socket=$HOME/tailscale/tailscaled.sock nc %h %p" \
+              '  ConnectTimeout 30' \
+              '  ServerAliveInterval 15' \
+              '  ControlMaster auto' \
+              '  ControlPath ~/.ssh/cm-%C' \
+              '  ControlPersist 2m' > ~/.ssh/config
+            ssh pi true
+
+  leave-tailnet:
+    description: >
+      Takes the job's node off the network at once, whether or not the deploy worked. Without it,
+      or in a job cancelled before it, Tailscale removes the node by itself, only later.
+    steps:
+      - run:
+          name: Leave the tailnet
+          when: always
+          command: ~/tailscale/tailscale --socket="$HOME/tailscale/tailscaled.sock" logout || true
+
 jobs:
   # Tests and publish share one job on purpose: a parallel test job would only pay a second
   # restore and spin-up.
@@ -138,15 +223,13 @@ jobs:
   deploy:
     working_directory: ~/<< pipeline.parameters.project-folder >>
     docker:
-      - image: cimg/base:current
+      - image: cimg/base:2026.11
     # Everything here waits on the network and on the box, so more vCPUs would only cost more.
     resource_class: arm.medium.gen2
     steps:
       - attach_workspace:
           at: ~/<< pipeline.parameters.project-folder >>
-      - add_ssh_keys:
-          fingerprints:
-            - "SHA256:UIwOHqUMl4umSJ+Ey3v5ljwWSVGELUlFgOLF+J+yUWg"
+      - connect-to-pi
       - run:
           name: Deploy to server
           no_output_timeout: 5m
@@ -156,21 +239,12 @@ jobs:
             TEMP_DIR="${LIVE_DIR}<< pipeline.parameters.temp-upload-folder-slug >>"
             PREVIOUS_DIR="${LIVE_DIR}<< pipeline.parameters.previous-release-folder-slug >>"
 
-            mkdir -p ~/.ssh
-            ssh-keyscan -p "$SSH_PORT" "$SSH_HOST" >> ~/.ssh/known_hosts
-
-            # Both ssh calls below ride one connection to the box, opened by the first of them: the
-            # second would otherwise pay its own TCP handshake, key exchange and authentication
-            # round trips. The connection is closed when the step ends, failed or not.
-            printf '%s\n' 'Host *' '  ControlMaster auto' '  ControlPath ~/.ssh/cm-%C' '  ControlPersist 2m' >> ~/.ssh/config
-            trap 'ssh -O exit -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 2> /dev/null || true' EXIT
-
             # Stream the release straight into a fresh temp folder: no archive to write, upload,
             # unpack and delete in separate steps, and compression overlaps the upload. tar keeps
             # file modes, so the executable stays executable. A broken stream fails `tar` on the
             # box, and with it this step, before anything below touches the live folder.
             tar -C "<< pipeline.parameters.build-dist-folder >>" -czf - . \
-              | ssh -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" "rm -rf '$TEMP_DIR' && mkdir -p '$TEMP_DIR' && tar -xzf - -C '$TEMP_DIR'"
+              | ssh pi "rm -rf '$TEMP_DIR' && mkdir -p '$TEMP_DIR' && tar -xzf - -C '$TEMP_DIR'"
 
             # Stop, swap and start in one remote shell. The API holds every running game in memory,
             # so it is down only for the swap and its own startup (tens of milliseconds for the
@@ -185,7 +259,7 @@ jobs:
             # First, though, the unit has to run the executable itself. One that still starts
             # `dotnet CatsAndMouseApi.dll` (the framework-dependent build before .NET 11) cannot
             # start this release, so the deploy stops there, with the live API untouched.
-            ssh -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" "set -e
+            ssh pi "set -e
               case \"\$(systemctl show kestrel-CATS_AND_MOUSE_API -p ExecStart --value)\" in
                 *'argv[]=$LIVE_DIR/CatsAndMouseApi ;'*) ;;
                 *) echo 'kestrel-CATS_AND_MOUSE_API does not start $LIVE_DIR/CatsAndMouseApi. Install kestrel/kestrel-CATS_AND_MOUSE_API.service from the raspberry repository first. Nothing was changed.' >&2
@@ -206,12 +280,14 @@ jobs:
               echo 'The API did not come up after the deploy.' >&2
               journalctl -u kestrel-CATS_AND_MOUSE_API -n 50 --no-pager >&2 || true
               exit 1"
+      - leave-tailnet
 
 workflows:
   build-and-deploy:
     jobs:
       - build
       - deploy:
+          context: pi-deploy
           serial-group: << pipeline.project.slug >>/<< pipeline.parameters.project-folder >>/prod-deploy
           requires:
             - build
