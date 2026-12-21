@@ -278,7 +278,7 @@ jobs:
                 sleep 0.2
               done
               echo 'The API did not come up after the deploy.' >&2
-              journalctl -u kestrel-CATS_AND_MOUSE_API -n 50 --no-pager >&2 || true
+              sudo -n journalctl -u kestrel-CATS_AND_MOUSE_API -n 50 --no-pager >&2 || true
               exit 1"
       - leave-tailnet
 
