@@ -253,8 +253,8 @@ jobs:
             #
             # `systemctl start` returns as soon as the process exists, so the step then waits for
             # the API to actually answer, through the same Host header nginx sends. A release that
-            # does not come up fails the deploy, with the service's last log lines, instead of
-            # passing while the game is down.
+            # does not come up fails the deploy, with the service's last log lines, and the one it
+            # replaced goes back live. The failed one stays in the temp folder until the next deploy.
             #
             # First, though, the unit has to run the executable itself. One that still starts
             # `dotnet CatsAndMouseApi.dll` (the framework-dependent build before .NET 11) cannot
@@ -270,15 +270,32 @@ jobs:
               if [ -d '$LIVE_DIR' ]; then mv '$LIVE_DIR' '$PREVIOUS_DIR'; fi
               mv '$TEMP_DIR' '$LIVE_DIR'
               sh '${SERVER_BASE_FOLDER}scripts/start-cats-and-mouse-api.sh'
-              for attempt in \$(seq 1 50); do
-                if curl -fsS -o /dev/null -m 2 -H 'Host: << pipeline.parameters.api-host >>' http://127.0.0.1:53000/status; then
-                  echo 'The API is up.'
-                  exit 0
-                fi
-                sleep 0.2
-              done
+              answers() {
+                for attempt in \$(seq 1 50); do
+                  if curl -fsS -o /dev/null -m 2 -H 'Host: << pipeline.parameters.api-host >>' http://127.0.0.1:53000/status; then
+                    return 0
+                  fi
+                  sleep 0.2
+                done
+                return 1
+              }
+              if answers; then
+                echo 'The API is up.'
+                exit 0
+              fi
               echo 'The API did not come up after the deploy.' >&2
               sudo -n journalctl -u kestrel-CATS_AND_MOUSE_API -n 50 --no-pager >&2 || true
+              if [ -d '$PREVIOUS_DIR' ]; then
+                sh '${SERVER_BASE_FOLDER}scripts/stop-cats-and-mouse-api.sh'
+                mv '$LIVE_DIR' '$TEMP_DIR'
+                mv '$PREVIOUS_DIR' '$LIVE_DIR'
+                sh '${SERVER_BASE_FOLDER}scripts/start-cats-and-mouse-api.sh'
+                if answers; then
+                  echo 'The release it replaced is back, and answers.' >&2
+                else
+                  echo 'The release it replaced is back, and does not answer either.' >&2
+                fi
+              fi
               exit 1"
       - leave-tailnet
 
