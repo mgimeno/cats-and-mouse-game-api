@@ -136,6 +136,10 @@ public sealed class HubIntegrationTests(WebApplicationFactory<Program> factory) 
         await using var app = factory.WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         await using var client = await HubClient.ConnectAsync(app.Server, TestContext.Current.CancellationToken);
 
+        // Startup may warn about the machine it runs on: the .NET container images set
+        // ASPNETCORE_HTTP_PORTS, which the app's own "Urls" setting overrides with a warning.
+        logs.Entries.Clear();
+
         var error = await Assert.ThrowsAsync<HubException>(() => client.Connection.InvokeAsync("Surrender", TestContext.Current.CancellationToken));
 
         Assert.Contains("Connection is not registered", error.Message, StringComparison.Ordinal);
