@@ -43,6 +43,11 @@ public sealed class ConnectionMapping<T>
         return result;
     }
 
+    public bool HasConnections(T key)
+    {
+        return _connections.ContainsKey(key);
+    }
+
     public T? GetKeyByConnection(string connectionId)
     {
         return _connectionToKey.TryGetValue(connectionId, out var key) ? key : default;

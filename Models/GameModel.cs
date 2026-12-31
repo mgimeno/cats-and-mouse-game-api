@@ -9,8 +9,11 @@ namespace CatsAndMouseApi.Models;
 /// </summary>
 public sealed class GameModel
 {
-    /// <summary>The feed keeps the latest entries only; a reconnecting client replays all of them.</summary>
-    public const int MaxFeedLength = 250;
+    /// <summary>
+    /// The feed keeps the latest entries only; a reconnecting client replays all of them. It is as
+    /// long as the UI's chat, which would drop anything older the moment it arrived.
+    /// </summary>
+    public const int MaxFeedLength = 100;
 
     private readonly TimeProvider _timeProvider;
     private readonly List<PlayerModel> _players = [with(capacity: 2)];

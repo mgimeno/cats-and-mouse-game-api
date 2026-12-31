@@ -81,15 +81,69 @@ public sealed class GameHubTests
         var secondTab = CreateHub("cats-connection-2");
         await secondTab.RegisterConnection("cats-user");
 
-        var status = _clients.Messages.Single(message => message.MethodName == "GameStatus");
-        Assert.Equal(["cats-connection", "cats-connection-2"], status.ConnectionIds);
-
-        var replayedChat = _clients.SinglePayload<ChatMessage>("ChatMessage", "cats-connection-2");
-        Assert.Equal("hello", replayedChat.ChatLine.Message);
-        Assert.DoesNotContain(_clients.Messages, message => message.MethodName == "ChatMessage" && message.ConnectionIds.Contains("cats-connection"));
+        Assert.Equal(game.GameId, _clients.SinglePayload<GameStatusMessage>("GameStatus", "cats-connection-2").GameStatus.GameId);
+        Assert.Equal("hello", _clients.SinglePayload<ChatMessage>("ChatMessage", "cats-connection-2").ChatLine.Message);
+        Assert.DoesNotContain(_clients.Messages, message => message.ConnectionId == "cats-connection");
 
         // A second tab of a player who never left is not a reconnection worth announcing.
         Assert.DoesNotContain(_clients.Messages, message => message.MethodName == "PlayerOnlyConnectionStatusChanged");
+    }
+
+    [Fact]
+    public async Task Answers_go_only_to_the_connection_that_asked()
+    {
+        await RegisteredHub("first-tab");
+        var secondTab = CreateHub("second-tab-connection");
+        await secondTab.RegisterConnection("first-tab-user");
+        _clients.Clear();
+
+        await secondTab.SendInProgressGameStatusToCaller();
+        await secondTab.SendWhetherHasInProgressGameToCaller();
+        await secondTab.SendGamesAwaitingForSecondPlayerToCallerAsync();
+
+        Assert.Equal(3, _clients.Messages.Count);
+        Assert.All(_clients.Messages, message => Assert.Equal("second-tab-connection", message.ConnectionId));
+    }
+
+    [Fact]
+    public async Task Finished_game_stays_on_screen_while_a_rematch_is_possible()
+    {
+        var (catsHub, mouseHub, game) = await StartedHubGame();
+        await mouseHub.Surrender();
+        _clients.Clear();
+
+        // The UI asks this on every return to the page, and goes home if there is no game.
+        await mouseHub.SendInProgressGameStatusToCaller();
+
+        var status = _clients.SinglePayload<GameStatusMessage>("GameStatus", "mouse-connection").GameStatus;
+        Assert.Equal(game.GameId, status.GameId);
+        Assert.True(status.Players[0].IsWinner);
+        Assert.Single(_clients.Messages);
+
+        await catsHub.ExitGame(new GameIdModel { GameId = game.GameId });
+        _clients.Clear();
+        await mouseHub.SendInProgressGameStatusToCaller();
+        Assert.False(_clients.SinglePayload<PlayerHasInProgressGameMessage>("HasInProgressGame", "mouse-connection").HasInProgressGame);
+    }
+
+    [Fact]
+    public async Task Reconnecting_at_the_end_of_a_game_brings_back_its_chat_and_the_chance_of_a_rematch()
+    {
+        var (catsHub, mouseHub, game) = await StartedHubGame();
+        await mouseHub.Surrender();
+        await mouseHub.OnDisconnectedAsync(null);
+        await catsHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        _clients.Clear();
+
+        var mouseAgain = CreateHub("mouse-connection-2");
+        await mouseAgain.RegisterConnection("mouse-user");
+
+        // No GameStatus, which would pull someone opening the home page into the old game, and no
+        // HasInProgressGame, which would close the screen of someone still looking at it.
+        Assert.Equal(["GameList", "PlayerHasSurrendered", "PlayerWantsRematch"], _clients.Messages.Select(message => message.MethodName));
+
+        await mouseAgain.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        Assert.True(await HasGameInProgress(mouseAgain, "mouse-connection-2"));
     }
 
     [Fact]
@@ -155,25 +209,43 @@ public sealed class GameHubTests
         await observerHub.RegisterConnection("observer-user");
         var creatorHub = CreateHub("creator-connection");
         await creatorHub.RegisterConnection("creator-user");
-        _clients.Clear();
 
         var created = await creatorHub.CreateGame(new CreateGameModel { UserName = "Creator", TeamId = TeamEnum.Cats });
 
         // The user id is the credential RegisterConnection asks for: only its owner may see it.
         Assert.Equal("creator-user", created.UserId);
 
-        var toCreator = _clients.SinglePayload<GameListMessage>("GameList", "creator-connection");
-        Assert.Equal("creator-user", Assert.Single(toCreator.GameList).UserId);
+        var broadcast = _games.BuildGameListBroadcast();
+        var toCreator = Assert.Single(broadcast, message => message.Audience == ClientMessageAudience.Connections);
+        Assert.Equal(["creator-connection"], toCreator.ConnectionIds);
+        Assert.Equal("creator-user", Assert.Single(Assert.IsType<GameListMessage>(toCreator.Message).GameList).UserId);
 
-        var broadcast = _clients.Messages.Single(message => message.MethodName == "GameList" && message.IsBroadcast);
-        Assert.Equal(["creator-connection"], broadcast.ConnectionIds);
-        var publicItem = Assert.Single(Assert.IsType<GameListMessage>(Assert.Single(broadcast.Arguments)).GameList);
+        var toEveryoneElse = Assert.Single(broadcast, message => message.Audience == ClientMessageAudience.AllExcept);
+        Assert.Equal(["creator-connection"], toEveryoneElse.ConnectionIds);
+        var publicItem = Assert.Single(Assert.IsType<GameListMessage>(toEveryoneElse.Message).GameList);
         Assert.Equal(string.Empty, publicItem.UserId);
         Assert.Equal("Creator", publicItem.UserName);
 
         _clients.Clear();
         await observerHub.SendGamesAwaitingForSecondPlayerToCallerAsync();
         Assert.Equal(string.Empty, Assert.Single(_clients.SinglePayload<GameListMessage>("GameList", "observer-connection").GameList).UserId);
+    }
+
+    [Fact]
+    public async Task Game_list_is_not_pushed_to_players_in_a_game()
+    {
+        var (catsHub, _, _) = await StartedHubGame();
+        await CreateWaitingGame("creator");
+
+        Assert.Equal(["cats-connection", "mouse-connection", "creator-connection"], ConnectionsLeftOut());
+
+        await catsHub.Surrender();
+        Assert.Equal(["creator-connection"], ConnectionsLeftOut());
+
+        IReadOnlyList<string> ConnectionsLeftOut()
+        {
+            return Assert.Single(_games.BuildGameListBroadcast(), message => message.Audience == ClientMessageAudience.AllExcept).ConnectionIds;
+        }
     }
 
     [Fact]
@@ -202,11 +274,8 @@ public sealed class GameHubTests
 
         await mouseHub.JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Mouse" });
 
-        Assert.Contains(_clients.Messages, message =>
-            message.MethodName == "GameStart" &&
-            message.ConnectionIds.Contains("cats-connection") &&
-            message.ConnectionIds.Contains("mouse-connection"));
-
+        _clients.SinglePayload<GameStartMessage>("GameStart", "cats-connection");
+        _clients.SinglePayload<GameStartMessage>("GameStart", "mouse-connection");
         var catsStatus = _clients.SinglePayload<GameStatusMessage>("GameStatus", "cats-connection").GameStatus;
         var mouseStatus = _clients.SinglePayload<GameStatusMessage>("GameStatus", "mouse-connection").GameStatus;
 
@@ -214,7 +283,7 @@ public sealed class GameHubTests
         Assert.Equal(1, mouseStatus.MyPlayerIndex);
         Assert.False(catsStatus.Players[0].IsTheirTurn);
         Assert.True(mouseStatus.Players[1].IsTheirTurn);
-        Assert.Empty(_clients.LastPayload<GameListMessage>("GameList").GameList);
+        Assert.Empty(PublicGameList());
     }
 
     [Fact]
@@ -314,6 +383,20 @@ public sealed class GameHubTests
     }
 
     [Fact]
+    public async Task Opponent_who_stopped_reading_does_not_hold_back_the_board_of_whoever_moves()
+    {
+        var (_, mouseHub, _) = await StartedHubGame();
+        _clients.Clear();
+        _clients.StalledConnectionId = "cats-connection";
+
+        var move = mouseHub.Move(new MoveFigureModel { FigureId = 0, RowIndex = 6, ColumnIndex = 3 });
+
+        Assert.False(move.IsCompleted);
+        var status = _clients.SinglePayload<GameStatusMessage>("GameStatus", "mouse-connection").GameStatus;
+        Assert.Equal(6, status.Players[1].Figures[0].Position.RowIndex);
+    }
+
+    [Fact]
     public async Task SendChatMessage_trims_whitespace_and_caps_payload_length()
     {
         var (_, mouseHub, game) = await StartedHubGame();
@@ -333,7 +416,81 @@ public sealed class GameHubTests
     }
 
     [Fact]
-    public async Task Disconnecting_last_connection_cancels_waiting_game()
+    public async Task Waiting_game_survives_a_lost_connection_but_is_not_listed_meanwhile()
+    {
+        var game = await CreateWaitingGame("creator");
+        var friendHub = await RegisteredHub("friend");
+        TakeGameListChange();
+
+        // Well into its wait, so that its age alone does not look like a long absence.
+        _time.Advance(GameService.AbandonedGameLifetime + GameService.PruneInterval);
+        await CreateHubFor("creator").OnDisconnectedAsync(null);
+        Assert.True(TakeGameListChange());
+        Assert.Empty(PublicGameList());
+
+        _time.Advance(GameService.PruneInterval);
+        await RegisteredHub("passer-by");
+        _clients.Clear();
+        await CreateHub("creator-connection-2").RegisterConnection("creator-user");
+
+        // Their page never stopped saying that it waits for an opponent. Now that is true again.
+        Assert.True(TakeGameListChange());
+        Assert.Equal("creator-user", Assert.Single(_clients.SinglePayload<GameListMessage>("GameList", "creator-connection-2").GameList).UserId);
+        Assert.Equal(game.GameId, Assert.Single(PublicGameList()).GameId);
+        await friendHub.JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Friend" });
+    }
+
+    [Fact]
+    public async Task Shared_link_works_while_the_creator_is_away_sending_it()
+    {
+        var game = await CreateWaitingGame("creator");
+        await CreateHubFor("creator").OnDisconnectedAsync(null);
+        var friendHub = await RegisteredHub("friend");
+
+        var linkedGame = await friendHub.GetWaitingGame(new GameIdModel { GameId = game.GameId });
+        Assert.Equal(game with { UserId = string.Empty }, linkedGame);
+
+        _clients.Clear();
+        await friendHub.JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Friend" });
+        Assert.Equal(["GameStart", "GameStatus", "PlayerOnlyConnectionStatusChanged"], _clients.Messages.Select(message => message.MethodName));
+        Assert.All(_clients.Messages, message => Assert.Equal("friend-connection", message.ConnectionId));
+        Assert.False(_clients.SinglePayload<PlayerOnlyConnectionStatusChangedMessage>("PlayerOnlyConnectionStatusChanged", "friend-connection").IsConnected);
+
+        // Back from the other app, the creator lands in the game.
+        _clients.Clear();
+        await CreateHub("creator-connection-2").RegisterConnection("creator-user");
+        Assert.Equal(game.GameId, _clients.SinglePayload<GameStatusMessage>("GameStatus", "creator-connection-2").GameStatus.GameId);
+        Assert.True(_clients.SinglePayload<PlayerOnlyConnectionStatusChangedMessage>("PlayerOnlyConnectionStatusChanged", "friend-connection").IsConnected);
+    }
+
+    [Fact]
+    public async Task GetWaitingGame_knows_whose_game_it_is_and_finds_only_waiting_ones()
+    {
+        var game = await CreateWaitingGame("creator");
+        var friendHub = await RegisteredHub("friend");
+
+        Assert.Equal("creator-user", (await CreateHubFor("creator").GetWaitingGame(new GameIdModel { GameId = game.GameId }))?.UserId);
+        Assert.Null(await friendHub.GetWaitingGame(new GameIdModel { GameId = "nope" }));
+
+        await friendHub.JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Friend" });
+        Assert.Null(await friendHub.GetWaitingGame(new GameIdModel { GameId = game.GameId }));
+    }
+
+    [Fact]
+    public async Task Waiting_game_is_dropped_once_its_creator_has_been_away_too_long()
+    {
+        await CreateWaitingGame("creator");
+        await CreateHubFor("creator").OnDisconnectedAsync(null);
+
+        _time.Advance(GameService.AbandonedGameLifetime + GameService.PruneInterval);
+        await RegisteredHub("passer-by");
+        await CreateHub("creator-connection-2").RegisterConnection("creator-user");
+
+        Assert.Empty(PublicGameList());
+    }
+
+    [Fact]
+    public async Task Waiting_game_is_not_offered_after_its_creator_leaves()
     {
         var creatorHub = CreateHub("creator-connection");
         await creatorHub.RegisterConnection("creator-user");
@@ -383,16 +540,55 @@ public sealed class GameHubTests
     }
 
     [Fact]
-    public async Task CancelGameThatHasNotStarted_removes_the_game_and_tells_everyone()
+    public async Task CancelGameThatHasNotStarted_removes_the_game_from_the_list()
     {
         var creatorHub = CreateHub("creator-connection");
         await creatorHub.RegisterConnection("creator-user");
         var game = await creatorHub.CreateGame(new CreateGameModel { UserName = "Creator", TeamId = TeamEnum.Cats });
-        _clients.Clear();
 
         await creatorHub.CancelGameThatHasNotStarted(new CancelGameModel { GameId = game.GameId, UserId = "creator-user" });
 
-        Assert.Empty(_clients.LastPayload<GameListMessage>("GameList").GameList);
+        Assert.Empty(PublicGameList());
+    }
+
+    [Fact]
+    public async Task Every_change_to_the_waiting_games_is_signalled()
+    {
+        var creatorHub = await RegisteredHub("creator");
+        Assert.False(TakeGameListChange());
+
+        var game = await creatorHub.CreateGame(new CreateGameModel { UserName = "Creator", TeamId = TeamEnum.Cats });
+        Assert.True(TakeGameListChange());
+        Assert.False(TakeGameListChange());
+
+        await creatorHub.CancelGameThatHasNotStarted(new CancelGameModel { GameId = game.GameId, UserId = "creator-user" });
+        Assert.True(TakeGameListChange());
+
+        game = await CreateWaitingGame("quiet-canceller");
+        TakeGameListChange();
+        await CreateHubFor("quiet-canceller").CancelGameThatHasNotStarted(new CancelGameModel
+        {
+            GameId = game.GameId,
+            UserId = "quiet-canceller-user",
+            SendAwaitingGamesToAllClients = false
+        });
+        Assert.False(TakeGameListChange());
+
+        game = await CreateWaitingGame("host");
+        TakeGameListChange();
+        await (await RegisteredHub("guest")).JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Guest" });
+        Assert.True(TakeGameListChange());
+
+        await CreateWaitingGame("leaver");
+        TakeGameListChange();
+        await CreateHubFor("leaver").OnDisconnectedAsync(null);
+        Assert.True(TakeGameListChange());
+
+        await CreateWaitingGame("patient");
+        TakeGameListChange();
+        // Nobody has to call the hub for this one: its creator may be the only one there.
+        _time.Advance(GameService.WaitingGameLifetime + GameService.PruneInterval);
+        Assert.True(TakeGameListChange());
     }
 
     [Fact]
@@ -408,6 +604,19 @@ public sealed class GameHubTests
         var mouseStatus = _clients.SinglePayload<GameStatusMessage>("GameStatus", "mouse-connection").GameStatus;
         Assert.True(mouseStatus.Players[mouseStatus.MyPlayerIndex].IsWinner);
         Assert.True(mouseStatus.Players[0].HasUserLeftTheGame);
+    }
+
+    [Fact]
+    public async Task ExitGame_works_even_if_the_game_no_longer_exists()
+    {
+        var (catsHub, _, game) = await StartedHubGame();
+        await catsHub.Surrender();
+        _time.Advance(GameService.FinishedGameLifetime + GameService.PruneInterval);
+        _clients.Clear();
+
+        await catsHub.ExitGame(new GameIdModel { GameId = game.GameId });
+
+        Assert.Empty(_clients.Messages);
     }
 
     [Fact]
@@ -431,6 +640,120 @@ public sealed class GameHubTests
         Assert.Equal(TeamEnum.Cats, mouseUserPlayer.TeamId);
         Assert.True(catsUserPlayer.IsTheirTurn);
         Assert.False(mouseUserPlayer.IsTheirTurn);
+    }
+
+    [Fact]
+    public async Task List_overtaken_by_a_change_while_it_was_being_sent_is_followed_by_another()
+    {
+        var creatorHub = await RegisteredHub("creator");
+        var observerHub = CreateHubFor("observer");
+        Func<Task>[] callsAnsweredWithTheList =
+        [
+            () => observerHub.RegisterConnection("observer-user"),
+            () => observerHub.SendGamesAwaitingForSecondPlayerToCallerAsync()
+        ];
+
+        foreach (var call in callsAnsweredWithTheList)
+        {
+            // Between the reading of the list and its sending, it changes and the change is broadcast.
+            _clients.OnNextSend = () =>
+            {
+                var game = creatorHub.CreateGame(new CreateGameModel { UserName = "Creator", TeamId = TeamEnum.Cats }).Result;
+                creatorHub.CancelGameThatHasNotStarted(new CancelGameModel { GameId = game.GameId, UserId = "creator-user" });
+                Assert.True(TakeGameListChange());
+            };
+
+            await call();
+
+            Assert.True(TakeGameListChange());
+        }
+    }
+
+    [Fact]
+    public async Task Rematch_is_refused_while_the_opponent_plays_someone_else()
+    {
+        var (catsHub, mouseHub, game) = await StartedHubGame();
+        await catsHub.Surrender();
+        await mouseHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        var otherGame = await mouseHub.CreateGame(new CreateGameModel { UserName = "Mouse", TeamId = TeamEnum.Mouse });
+        await (await RegisteredHub("other")).JoinGame(new JoinGameModel { GameId = otherGame.GameId, UserName = "Other" });
+
+        var exception = await Assert.ThrowsAsync<HubException>(() => catsHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId }));
+
+        Assert.Equal("Opponent is playing another game", exception.Message);
+        _clients.Clear();
+        await mouseHub.SendInProgressGameStatusToCaller();
+        Assert.Equal(otherGame.GameId, _clients.SinglePayload<GameStatusMessage>("GameStatus", "mouse-connection").GameStatus.GameId);
+    }
+
+    [Fact]
+    public async Task Rematch_withdraws_a_game_either_player_was_waiting_in()
+    {
+        var (catsHub, mouseHub, game) = await StartedHubGame();
+        await catsHub.Surrender();
+        await mouseHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        await mouseHub.CreateGame(new CreateGameModel { UserName = "Mouse", TeamId = TeamEnum.Mouse });
+        Assert.Single(PublicGameList());
+
+        await catsHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+
+        Assert.Empty(PublicGameList());
+        Assert.True(await HasGameInProgress(mouseHub, "mouse-connection"));
+
+        // A repeated request, from a double click say, changes nothing.
+        _clients.Clear();
+        await catsHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        Assert.Empty(_clients.Messages);
+    }
+
+    [Fact]
+    public async Task A_player_cannot_create_or_join_another_game_while_playing()
+    {
+        var (catsHub, _, _) = await StartedHubGame();
+        var otherGame = await CreateWaitingGame("other");
+
+        var onCreate = await Assert.ThrowsAsync<HubException>(() => catsHub.CreateGame(new CreateGameModel { UserName = "Cats", TeamId = TeamEnum.Cats }));
+        var onJoin = await Assert.ThrowsAsync<HubException>(() => catsHub.JoinGame(new JoinGameModel { GameId = otherGame.GameId, UserName = "Cats" }));
+
+        Assert.Equal("You are already playing another game", onCreate.Message);
+        Assert.Equal("You are already playing another game", onJoin.Message);
+    }
+
+    [Fact]
+    public async Task Joining_a_game_withdraws_the_one_the_player_was_waiting_in()
+    {
+        var game = await CreateWaitingGame("host");
+        var ownGame = await CreateWaitingGame("guest");
+
+        await CreateHubFor("guest").JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Guest" });
+
+        Assert.Empty(PublicGameList());
+        var thirdHub = await RegisteredHub("third");
+        var exception = await Assert.ThrowsAsync<HubException>(() => thirdHub.JoinGame(new JoinGameModel { GameId = ownGame.GameId, UserName = "Third" }));
+        Assert.Equal("Game does not exist", exception.Message);
+    }
+
+    [Fact]
+    public async Task A_missing_argument_is_a_rule_violation()
+    {
+        var hub = await RegisteredHub("sloppy");
+        Func<Task>[] calls =
+        [
+            () => hub.RegisterConnection(null!),
+            () => hub.CreateGame(null!),
+            () => hub.GetWaitingGame(null!),
+            () => hub.JoinGame(null!),
+            () => hub.Move(null!),
+            () => hub.CancelGameThatHasNotStarted(null!),
+            () => hub.SendChatMessage(null!),
+            () => hub.ExitGame(null!),
+            () => hub.PlayerWantsToRematch(null!)
+        ];
+
+        foreach (var call in calls)
+        {
+            await Assert.ThrowsAsync<HubException>(call);
+        }
     }
 
     [Fact]
@@ -466,6 +789,21 @@ public sealed class GameHubTests
     }
 
     [Fact]
+    public async Task Expiry_of_a_finished_game_leaves_its_rematch_alone()
+    {
+        var (catsHub, mouseHub, game) = await StartedHubGame();
+        await catsHub.Surrender();
+        await catsHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        await mouseHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+
+        _time.Advance(GameService.FinishedGameLifetime + GameService.PruneInterval);
+
+        var exception = await Assert.ThrowsAsync<HubException>(() => mouseHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId }));
+        Assert.Equal("Game does not exist", exception.Message);
+        Assert.True(await HasGameInProgress(mouseHub, "mouse-connection"));
+    }
+
+    [Fact]
     public async Task Inactive_game_in_progress_expires_but_an_active_one_does_not()
     {
         var (_, mouseHub, _) = await StartedHubGame();
@@ -485,29 +823,83 @@ public sealed class GameHubTests
     }
 
     [Fact]
-    public async Task Storage_cap_evicts_the_least_recently_active_games_that_are_not_in_progress()
+    public async Task Abandoned_game_expires_counting_from_when_its_last_player_left()
     {
-        var (_, mouseHub, _) = await StartedHubGame();
+        var (catsHub, mouseHub, _) = await StartedHubGame();
+        await catsHub.OnDisconnectedAsync(null);
 
-        var waitingGames = new List<GameListItem>();
-        for (var i = 0; i < GameService.MaxStoredGames; i++)
-        {
-            _time.Advance(TimeSpan.FromMilliseconds(1));
-            var hub = CreateHub($"connection-{i}");
-            await hub.RegisterConnection($"user-{i}");
-            waitingGames.Add(await hub.CreateGame(new CreateGameModel { UserName = $"User {i}", TeamId = TeamEnum.Cats }));
-        }
+        // One player is enough to keep the game, however long the other has been away. When that one
+        // drops too the time starts then, or a moment without signal would cost them the game.
+        _time.Advance(GameService.AbandonedGameLifetime * 2);
+        await mouseHub.OnDisconnectedAsync(null);
+        _time.Advance(GameService.AbandonedGameLifetime - TimeSpan.FromSeconds(1));
+        await RegisteredHub("passer-by");
 
-        // 501 games against a cap of 500: the oldest waiting game went, the game in progress stayed.
-        var joinerHub = CreateHub("joiner-connection");
-        await joinerHub.RegisterConnection("joiner-user");
-        var exception = await Assert.ThrowsAsync<HubException>(() => joinerHub.JoinGame(new JoinGameModel { GameId = waitingGames[0].GameId, UserName = "Joiner" }));
+        var mouseInTime = CreateHub("mouse-connection-2");
+        await mouseInTime.RegisterConnection("mouse-user");
+        Assert.True(await HasGameInProgress(mouseInTime, "mouse-connection-2"));
+
+        await mouseInTime.OnDisconnectedAsync(null);
+        _time.Advance(GameService.AbandonedGameLifetime + GameService.PruneInterval);
+        await RegisteredHub("another-passer-by");
+
+        var mouseTooLate = CreateHub("mouse-connection-3");
+        await mouseTooLate.RegisterConnection("mouse-user");
+        Assert.False(await HasGameInProgress(mouseTooLate, "mouse-connection-3"));
+    }
+
+    [Fact]
+    public async Task Full_store_refuses_a_new_game_rather_than_drop_one_with_a_player_in_it()
+    {
+        var oldestGame = await CreateWaitingGame("oldest");
+        await FillStore(alreadyStored: 1);
+        var lateHub = await RegisteredHub("late");
+
+        var exception = await Assert.ThrowsAsync<HubException>(() => lateHub.CreateGame(new CreateGameModel { UserName = "Late", TeamId = TeamEnum.Cats }));
+
+        Assert.Equal("The server is full, try again later", exception.Message);
+        await lateHub.JoinGame(new JoinGameModel { GameId = oldestGame.GameId, UserName = "Late" });
+    }
+
+    [Fact]
+    public async Task Full_store_drops_the_least_recently_active_game_that_is_over_or_abandoned()
+    {
+        // By last activity: a game being played, one that is over, one both players have left.
+        var (_, liveMouseHub, _) = await StartedHubGame("live-");
+        _time.Advance(TimeSpan.FromSeconds(1));
+        var (finishedCatsHub, _, finishedGame) = await StartedHubGame("finished-");
+        await finishedCatsHub.Surrender();
+        _time.Advance(TimeSpan.FromSeconds(1));
+        var (abandonedCatsHub, abandonedMouseHub, _) = await StartedHubGame("abandoned-");
+        await abandonedCatsHub.OnDisconnectedAsync(null);
+        await abandonedMouseHub.OnDisconnectedAsync(null);
+        await FillStore(alreadyStored: 3);
+
+        await CreateWaitingGame("first-newcomer");
+        var exception = await Assert.ThrowsAsync<HubException>(() => finishedCatsHub.PlayerWantsToRematch(new GameIdModel { GameId = finishedGame.GameId }));
         Assert.Equal("Game does not exist", exception.Message);
-        await joinerHub.JoinGame(new JoinGameModel { GameId = waitingGames[1].GameId, UserName = "Joiner" });
 
-        _clients.Clear();
-        await mouseHub.SendWhetherHasInProgressGameToCaller();
-        Assert.True(_clients.SinglePayload<PlayerHasInProgressGameMessage>("HasInProgressGame", "mouse-connection").HasInProgressGame);
+        await CreateWaitingGame("second-newcomer");
+        var abandonedCatsAgain = CreateHub("abandoned-cats-connection-2");
+        await abandonedCatsAgain.RegisterConnection("abandoned-cats-user");
+        Assert.False(await HasGameInProgress(abandonedCatsAgain, "abandoned-cats-connection-2"));
+
+        await Assert.ThrowsAsync<HubException>(() => CreateWaitingGame("third-newcomer"));
+        Assert.True(await HasGameInProgress(liveMouseHub, "live-mouse-connection"));
+    }
+
+    [Fact]
+    public async Task Rematch_finds_room_in_a_full_store()
+    {
+        var (catsHub, mouseHub, game) = await StartedHubGame();
+        await FillStore(alreadyStored: 1);
+        await catsHub.Surrender();
+
+        await catsHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+        await mouseHub.PlayerWantsToRematch(new GameIdModel { GameId = game.GameId });
+
+        Assert.True(await HasGameInProgress(catsHub, "cats-connection"));
+        Assert.True(await HasGameInProgress(mouseHub, "mouse-connection"));
     }
 
     [Fact]
@@ -539,14 +931,59 @@ public sealed class GameHubTests
         };
     }
 
-    private async Task<(GameHub CatsHub, GameHub MouseHub, GameListItem Game)> StartedHubGame()
+    private GameHub CreateHubFor(string name)
     {
-        var catsHub = CreateHub("cats-connection");
-        var mouseHub = CreateHub("mouse-connection");
+        return CreateHub($"{name}-connection");
+    }
 
-        await catsHub.RegisterConnection("cats-user");
+    private async Task<GameHub> RegisteredHub(string name)
+    {
+        var hub = CreateHubFor(name);
+        await hub.RegisterConnection($"{name}-user");
+        return hub;
+    }
+
+    private async Task<GameListItem> CreateWaitingGame(string name)
+    {
+        var hub = await RegisteredHub(name);
+        return await hub.CreateGame(new CreateGameModel { UserName = name, TeamId = TeamEnum.Cats });
+    }
+
+    private async Task FillStore(int alreadyStored)
+    {
+        for (var i = alreadyStored; i < GameService.MaxStoredGames; i++)
+        {
+            await CreateWaitingGame($"filler-{i}");
+        }
+    }
+
+    private async Task<bool> HasGameInProgress(GameHub hub, string connectionId)
+    {
+        _clients.Clear();
+        await hub.SendWhetherHasInProgressGameToCaller();
+        return _clients.SinglePayload<PlayerHasInProgressGameMessage>("HasInProgressGame", connectionId).HasInProgressGame;
+    }
+
+    /// <summary>The list as everyone but the creators gets it.</summary>
+    private GameListItem[] PublicGameList()
+    {
+        var toEveryoneElse = _games.BuildGameListBroadcast().Single(message => message.Audience == ClientMessageAudience.AllExcept);
+        return Assert.IsType<GameListMessage>(toEveryoneElse.Message).GameList;
+    }
+
+    private bool TakeGameListChange()
+    {
+        return _games.GameListChanges.TryRead(out _);
+    }
+
+    private async Task<(GameHub CatsHub, GameHub MouseHub, GameListItem Game)> StartedHubGame(string prefix = "")
+    {
+        var catsHub = CreateHub($"{prefix}cats-connection");
+        var mouseHub = CreateHub($"{prefix}mouse-connection");
+
+        await catsHub.RegisterConnection($"{prefix}cats-user");
         var game = await catsHub.CreateGame(new CreateGameModel { UserName = "Cats", TeamId = TeamEnum.Cats });
-        await mouseHub.RegisterConnection("mouse-user");
+        await mouseHub.RegisterConnection($"{prefix}mouse-user");
         await mouseHub.JoinGame(new JoinGameModel { GameId = game.GameId, UserName = "Mouse" });
 
         return (catsHub, mouseHub, game);
@@ -556,14 +993,27 @@ public sealed class GameHubTests
 internal sealed class RecordingHubCallerClients : IHubCallerClients
 {
     public List<SentClientMessage> Messages { get; } = [];
+    public Action? OnNextSend { get; set; }
 
-    public IClientProxy All => new RecordingClientProxy(Messages, [], isBroadcast: true);
+    /// <summary>A connection whose client has stopped reading: what is sent to it stays pending.</summary>
+    public string? StalledConnectionId { get; set; }
+
+    // Broadcasts are not the hub's to send. See GameListBroadcaster.
+    public IClientProxy All => throw new NotSupportedException();
     public IClientProxy Caller => throw new NotSupportedException();
     public IClientProxy Others => throw new NotSupportedException();
 
-    public IClientProxy AllExcept(IReadOnlyList<string> excludedConnectionIds) => new RecordingClientProxy(Messages, excludedConnectionIds, isBroadcast: true);
-    public IClientProxy Client(string connectionId) => new RecordingClientProxy(Messages, [connectionId], isBroadcast: false);
-    public IClientProxy Clients(IReadOnlyList<string> connectionIds) => new RecordingClientProxy(Messages, connectionIds, isBroadcast: false);
+    public IClientProxy AllExcept(IReadOnlyList<string> excludedConnectionIds) => throw new NotSupportedException();
+    public IClientProxy Client(string connectionId)
+    {
+        var onSend = OnNextSend;
+        OnNextSend = null;
+        onSend?.Invoke();
+        return new RecordingClientProxy(Messages, connectionId, connectionId == StalledConnectionId ? new TaskCompletionSource().Task : Task.CompletedTask);
+    }
+
+    // Not to be used: it walks every connection to the server. See HubClientsExtensions.
+    public IClientProxy Clients(IReadOnlyList<string> connectionIds) => throw new NotSupportedException();
     public IClientProxy Group(string groupName) => throw new NotSupportedException();
     public IClientProxy GroupExcept(string groupName, IReadOnlyList<string> excludedConnectionIds) => throw new NotSupportedException();
     public IClientProxy Groups(IReadOnlyList<string> groupNames) => throw new NotSupportedException();
@@ -576,13 +1026,12 @@ internal sealed class RecordingHubCallerClients : IHubCallerClients
         Messages.Clear();
     }
 
-    /// <summary>The one message sent to exactly that connection by name (broadcasts excluded).</summary>
+    /// <summary>The one message by that name sent to the connection.</summary>
     public T SinglePayload<T>(string methodName, string connectionId)
     {
         var message = Messages.Single(message =>
             message.MethodName == methodName &&
-            !message.IsBroadcast &&
-            message.ConnectionIds.Contains(connectionId));
+            message.ConnectionId == connectionId);
 
         return Assert.IsType<T>(Assert.Single(message.Arguments));
     }
@@ -594,24 +1043,16 @@ internal sealed class RecordingHubCallerClients : IHubCallerClients
     }
 }
 
-internal sealed class RecordingClientProxy(
-    List<SentClientMessage> messages,
-    IReadOnlyList<string> connectionIds,
-    bool isBroadcast) : IClientProxy
+internal sealed class RecordingClientProxy(List<SentClientMessage> messages, string connectionId, Task result) : IClientProxy
 {
     public Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default)
     {
-        messages.Add(new SentClientMessage(method, [.. connectionIds], args, isBroadcast));
-        return Task.CompletedTask;
+        messages.Add(new SentClientMessage(method, connectionId, args));
+        return result;
     }
 }
 
-/// <param name="ConnectionIds">The recipients, or for a broadcast the connections it excludes.</param>
-internal sealed record SentClientMessage(
-    string MethodName,
-    IReadOnlyList<string> ConnectionIds,
-    IReadOnlyList<object?> Arguments,
-    bool IsBroadcast);
+internal sealed record SentClientMessage(string MethodName, string ConnectionId, IReadOnlyList<object?> Arguments);
 
 internal sealed class TestHubCallerContext(string connectionId) : HubCallerContext
 {

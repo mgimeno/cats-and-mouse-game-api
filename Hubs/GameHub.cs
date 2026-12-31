@@ -8,7 +8,8 @@ namespace CatsAndMouseApi.Hubs;
 /// <summary>
 /// The SignalR surface the UI calls. Method names and parameter shapes are the client contract.
 /// All state and rules live in <see cref="GameService"/>; each method hands the caller's
-/// connection to it and delivers the messages it returns.
+/// connection to it and delivers the messages it returns. A change to the waiting games reaches
+/// everyone through <see cref="GameListBroadcaster"/> instead, so no call here waits for that.
 /// </summary>
 public sealed class GameHub(GameService games) : Hub
 {
@@ -23,93 +24,80 @@ public sealed class GameHub(GameService games) : Hub
     /// </remarks>
     public Task Ping() => Task.CompletedTask;
 
-    public Task RegisterConnection(string userId)
+    public async Task RegisterConnection(string userId)
     {
-        return SendAsync(games.RegisterConnection(Context.ConnectionId, userId));
+        var gameListVersion = games.GameListVersion;
+        await Clients.SendAsync(games.RegisterConnection(Context.ConnectionId, userId));
+        games.BroadcastGameListIfChangedSince(gameListVersion);
     }
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
-        await SendAsync(games.Disconnect(Context.ConnectionId));
+        await Clients.SendAsync(games.Disconnect(Context.ConnectionId));
         await base.OnDisconnectedAsync(exception);
     }
 
-    public async Task<GameListItem> CreateGame(CreateGameModel model)
+    public Task<GameListItem> CreateGame(CreateGameModel model)
     {
-        var (game, messages) = games.CreateGame(Context.ConnectionId, model);
-        await SendAsync(messages);
-        return game;
+        return Task.FromResult(games.CreateGame(Context.ConnectionId, model));
+    }
+
+    public Task<GameListItem?> GetWaitingGame(GameIdModel model)
+    {
+        return Task.FromResult(games.GetWaitingGame(Context.ConnectionId, model));
     }
 
     public Task JoinGame(JoinGameModel model)
     {
-        return SendAsync(games.JoinGame(Context.ConnectionId, model));
+        return Clients.SendAsync(games.JoinGame(Context.ConnectionId, model));
     }
 
     public Task Move(MoveFigureModel model)
     {
-        return SendAsync(games.Move(Context.ConnectionId, model));
+        return Clients.SendAsync(games.Move(Context.ConnectionId, model));
     }
 
     public Task CancelGameThatHasNotStarted(CancelGameModel model)
     {
-        return SendAsync(games.CancelGameThatHasNotStarted(Context.ConnectionId, model));
+        games.CancelGameThatHasNotStarted(Context.ConnectionId, model);
+        return Task.CompletedTask;
     }
 
     public Task SendInProgressGameStatusToCaller()
     {
-        return SendAsync(games.GetInProgressGameStatus(Context.ConnectionId));
+        return Clients.SendAsync(games.GetInProgressGameStatus(Context.ConnectionId));
     }
 
     public Task SendWhetherHasInProgressGameToCaller()
     {
-        return SendAsync(games.GetHasInProgressGame(Context.ConnectionId));
+        return Clients.SendAsync(games.GetHasInProgressGame(Context.ConnectionId));
     }
 
     public Task SendChatMessage(ChatLineSentByClientModel model)
     {
-        return SendAsync(games.SendChatMessage(Context.ConnectionId, model));
+        return Clients.SendAsync(games.SendChatMessage(Context.ConnectionId, model));
     }
 
     public Task ExitGame(GameIdModel model)
     {
-        return SendAsync(games.ExitGame(Context.ConnectionId, model));
+        return Clients.SendAsync(games.ExitGame(Context.ConnectionId, model));
     }
 
     public Task Surrender()
     {
-        return SendAsync(games.Surrender(Context.ConnectionId));
+        return Clients.SendAsync(games.Surrender(Context.ConnectionId));
     }
 
     public Task PlayerWantsToRematch(GameIdModel model)
     {
-        return SendAsync(games.PlayerWantsToRematch(Context.ConnectionId, model));
+        return Clients.SendAsync(games.PlayerWantsToRematch(Context.ConnectionId, model));
     }
 
     // The client calls it by this exact name, "Async" included.
-    public Task SendGamesAwaitingForSecondPlayerToCallerAsync()
+    public async Task SendGamesAwaitingForSecondPlayerToCallerAsync()
     {
-        return SendAsync(games.GetGameList(Context.ConnectionId));
-    }
-
-    /// <summary>
-    /// One at a time and in order: a client has to see GameStart before the GameStatus that
-    /// follows it, and chat lines in the order they were said. Each send normally completes
-    /// synchronously, straight into the connection's output pipe.
-    /// </summary>
-    private async Task SendAsync(IReadOnlyList<ClientMessage> messages)
-    {
-        for (var i = 0; i < messages.Count; i++)
-        {
-            var message = messages[i];
-            if (message.Audience == ClientMessageAudience.AllExcept)
-            {
-                await Clients.AllExcept(message.ConnectionIds).SendAsync(message.MethodName, message.Message);
-            }
-            else if (message.ConnectionIds.Count > 0)
-            {
-                await Clients.Clients(message.ConnectionIds).SendAsync(message.MethodName, message.Message);
-            }
-        }
+        var gameListVersion = games.GameListVersion;
+        await Clients.SendAsync(games.GetGameList(Context.ConnectionId));
+        games.BroadcastGameListIfChangedSince(gameListVersion);
     }
 }

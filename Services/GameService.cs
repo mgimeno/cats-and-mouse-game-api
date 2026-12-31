@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Threading.Channels;
 using CatsAndMouseApi.Enums;
 using CatsAndMouseApi.Hubs;
 using CatsAndMouseApi.Models;
@@ -12,18 +13,22 @@ namespace CatsAndMouseApi.Services;
 /// Every game and every registered connection, in memory. A singleton: hubs are created per
 /// invocation, so the state lives here and the hub stays a thin transport. Each operation runs
 /// under one lock and returns the messages it produced; the hub sends them after the lock is
-/// released, so no client I/O ever happens while the lock is held. A rule violation is a
-/// <see cref="HubException"/>, whose message the caller receives.
+/// released, so no client I/O ever happens while the lock is held. A change to the waiting games
+/// is only signalled here: <see cref="GameListBroadcaster"/> sends the new list to everyone. A rule
+/// violation is a <see cref="HubException"/>, whose message the caller receives.
 /// </summary>
 public sealed class GameService
 {
     public const int MaxChatMessageLength = 1000;
-    public const int MaxStoredGames = 500;
+
+    // A game takes about 2 KB, and 0.2 MB more once its feed is full of the longest chat lines. So
+    // this bounds the store at about half a gigabyte, whatever clients do.
+    public const int MaxStoredGames = 2_000;
 
     // The game list goes to every connected client whenever it changes, and each creator gets a
     // copy of their own. Capping it bounds that work at a few thousand items per change however
-    // many games are waiting, where all 500 would cost hundreds of thousands. A hundred is far
-    // more than anyone scrolls through to pick an opponent.
+    // many games are waiting, where a full store of them would cost millions. A hundred is far more
+    // than anyone scrolls through to pick an opponent.
     public const int MaxListedGames = 100;
 
     // The UI caps names at 10 characters. The server cannot trust that, and a name is broadcast to
@@ -38,23 +43,62 @@ public sealed class GameService
     public static readonly TimeSpan FinishedGameLifetime = TimeSpan.FromHours(2);
     public static readonly TimeSpan InactiveGameLifetime = TimeSpan.FromHours(12);
 
-    // Lifetimes are minutes to hours long, so expiring games on every call bought nothing but a
-    // walk over every game per message. Every 15 seconds keeps expiry exact to well within that.
+    // For a game that none of its players is connected to any more. Long enough to come back from a
+    // locked phone or a lost signal, and short enough that games people walk out on do not pile up.
+    public static readonly TimeSpan AbandonedGameLifetime = TimeSpan.FromMinutes(15);
+
+    // Lifetimes are minutes to hours long, so this keeps expiry exact to well within them.
     public static readonly TimeSpan PruneInterval = TimeSpan.FromSeconds(15);
 
     private const int GameIdLength = 5;
 
     private readonly TimeProvider _timeProvider;
-    private readonly long _pruneIntervalTicks;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, GameModel> _games = [with(StringComparer.Ordinal)];
+
+    // Each user's latest game, so that finding it does not walk every game on every message. It is
+    // the only one that can be waiting or being played, since a user has one such game at most. The
+    // entry stays when the game ends, until the user's next game or its removal: check its state.
+    private readonly Dictionary<string, GameModel> _latestGames = [with(StringComparer.Ordinal)];
+
+    // One slot: a change signalled while another waits to be picked up is the same news, because the
+    // list is built after the slot is emptied and so holds both.
+    private readonly Channel<bool> _gameListChanges = Channel.CreateBounded<bool>(
+        new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
+
     private readonly ConnectionMapping<string> _connections = new();
-    private long _nextPruneTimestamp;
+
+    // Only held on to: a timer that nothing refers to can be collected, and then it stops.
+    private readonly ITimer _pruneTimer;
+
+    private long _gameListVersion;
 
     public GameService(TimeProvider timeProvider)
     {
         _timeProvider = timeProvider;
-        _pruneIntervalTicks = (long)(PruneInterval.TotalSeconds * timeProvider.TimestampFrequency);
+
+        // On a timer and not on the next call, which on a quiet server may be hours away: a player
+        // whose waiting game has expired would meanwhile sit and wait for nobody.
+        _pruneTimer = timeProvider.CreateTimer(_ => PruneExpiredGames(), state: null, PruneInterval, PruneInterval);
+    }
+
+    /// <summary>Readable once the waiting games have changed since the last read.</summary>
+    public ChannelReader<bool> GameListChanges => _gameListChanges.Reader;
+
+    /// <summary>Goes up with every change to the waiting games.</summary>
+    public long GameListVersion => Volatile.Read(ref _gameListVersion);
+
+    /// <summary>
+    /// To be called once a list meant for one client is written, with the version from before it was
+    /// read. A change in between may have been broadcast already, and that client is then left with
+    /// the older list, which arrived last. Broadcasting again puts it right.
+    /// </summary>
+    public void BroadcastGameListIfChangedSince(long version)
+    {
+        if (GameListVersion != version)
+        {
+            _gameListChanges.Writer.TryWrite(true);
+        }
     }
 
     public IReadOnlyList<ClientMessage> RegisterConnection(string connectionId, string? userId)
@@ -68,27 +112,42 @@ public sealed class GameService
             // Outside it, a message sent in between would be broadcast to this brand new connection
             // *and* appear in the replay it is about to receive, showing up twice in the chat.
             var connectionCount = _connections.Add(userId, connectionId);
-            PruneExpiredGamesIfDue();
 
-            var userConnections = _connections.GetConnectionsByKey(userId);
-            var game = FindInProgressGameForUser(userId);
-            if (game is not null)
+            if (FindInProgressGameForUser(userId) is { } game)
             {
                 var player = GetRequiredPlayer(game, userId);
-                messages.Add(BuildGameStatusMessage(game, player, userConnections));
+                messages.Add(BuildGameStatusMessage(game, player, [connectionId]));
                 AddFeedReplay(messages, game, connectionId);
 
                 if (connectionCount == 1)
                 {
                     AddConnectionStatusChanged(messages, game, player, isConnected: true);
                 }
+
+                messages.Add(BuildHasInProgressGameMessage(connectionId, hasInProgressGame: true));
             }
             else
             {
-                messages.Add(BuildGameListMessageForUser(userId, userConnections));
-            }
+                if (connectionCount == 1 && HasWaitingGameCreatedBy(userId))
+                {
+                    // Its creator is back, so it is on offer again.
+                    SignalGameListChange();
+                }
 
-            messages.Add(BuildHasInProgressGameMessage(userConnections, game is not null));
+                messages.Add(BuildGameListMessageForUser(userId, connectionId));
+
+                if (FindGameOnScreen(userId) is { } finishedGame)
+                {
+                    // The player may be reconnecting from the end of that game. The UI closes that
+                    // screen on hearing that no game is in progress, so it is not told; the screen
+                    // asks for its game itself.
+                    AddFeedReplay(messages, finishedGame, connectionId);
+                }
+                else
+                {
+                    messages.Add(BuildHasInProgressGameMessage(connectionId, hasInProgressGame: false));
+                }
+            }
         }
 
         return messages;
@@ -104,55 +163,61 @@ public sealed class GameService
                 return [];
             }
 
-            PruneExpiredGamesIfDue();
-
             List<ClientMessage> messages = [];
             var userId = result.Key;
-            var game = FindInProgressGameForUser(userId);
-
-            if (CancelWaitingGamesCreatedBy(userId))
+            if (_latestGames.TryGetValue(userId, out var game))
             {
-                AddGameListBroadcast(messages);
-            }
-
-            if (game?.GetPlayerByUserId(userId) is { } player)
-            {
-                AddConnectionStatusChanged(messages, game, player, isConnected: false);
+                if (game.IsWaitingForSecondPlayer())
+                {
+                    // Not cancelled, only taken off the list until its creator is back. A moment
+                    // without signal looks the same from here as a closed page, and that page would
+                    // go on saying that it waits for an opponent.
+                    game.Touch();
+                    SignalGameListChange();
+                }
+                else if (game.IsGameInProgress())
+                {
+                    AddConnectionStatusChanged(messages, game, GetRequiredPlayer(game, userId), isConnected: false);
+                }
             }
 
             return messages;
         }
     }
 
-    public (GameListItem Game, IReadOnlyList<ClientMessage> Messages) CreateGame(string connectionId, CreateGameModel model)
+    /// <summary>The new game as its creator sees it.</summary>
+    public GameListItem CreateGame(string connectionId, CreateGameModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
-        List<ClientMessage> messages = [];
+        ThrowIfMissing(model);
 
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
             var userName = NormalizeUserName(model.UserName);
             ValidateTeam(model.TeamId);
-            PruneExpiredGamesIfDue();
 
             if (HasWaitingGameCreatedBy(userId))
             {
                 throw new HubException("You are already creating another game");
             }
 
+            if (FindInProgressGameForUser(userId) is not null)
+            {
+                throw new HubException("You are already playing another game");
+            }
+
             var game = AddNewGame(model.GamePassword);
             game.SetFirstPlayer(model.TeamId, userName, userId);
-            EvictExcessGames();
+            _latestGames[userId] = game;
 
-            AddGameListBroadcast(messages);
-            return (BuildGameListItem(game, includeUserId: true), messages);
+            SignalGameListChange();
+            return BuildGameListItem(game, includeUserId: true);
         }
     }
 
     public IReadOnlyList<ClientMessage> JoinGame(string connectionId, JoinGameModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
+        ThrowIfMissing(model);
         List<ClientMessage> messages = [];
 
         lock (_lock)
@@ -160,7 +225,6 @@ public sealed class GameService
             var userId = GetRequiredUserId(connectionId);
             var userName = NormalizeUserName(model.UserName);
             var gameId = NormalizeRequired(model.GameId, "Game id is required");
-            PruneExpiredGamesIfDue();
 
             if (!_games.TryGetValue(gameId, out var game))
             {
@@ -182,12 +246,28 @@ public sealed class GameService
                 throw new HubException("You cannot join your own game");
             }
 
+            if (FindInProgressGameForUser(userId) is not null)
+            {
+                throw new HubException("You are already playing another game");
+            }
+
+            // Otherwise somebody could join that one too, and this user would be in two games.
+            CancelWaitingGameCreatedBy(userId);
+
             game.SetSecondPlayer(userName, userId);
             game.Start();
+            _latestGames[userId] = game;
 
             messages.Add(ClientMessage.To(GetConnectionsOfPlayers(game), ClientMethodNames.GameStart, GameStartMessage.Instance));
             AddGameStatusForAllPlayers(messages, game);
-            AddGameListBroadcast(messages);
+            SignalGameListChange();
+
+            var creator = game.Players[0];
+            if (!_connections.HasConnections(creator.UserId))
+            {
+                // They shared the link and are not back yet. This says why nobody answers.
+                AddConnectionStatusChanged(messages, game, creator, isConnected: false);
+            }
         }
 
         return messages;
@@ -195,20 +275,14 @@ public sealed class GameService
 
     public IReadOnlyList<ClientMessage> Move(string connectionId, MoveFigureModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
+        ThrowIfMissing(model);
         List<ClientMessage> messages = [];
 
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
             var game = GetRequiredInProgressGame(userId);
-            if (game.IsGameOver())
-            {
-                throw new HubException("Game is over");
-            }
-
             var player = GetRequiredPlayer(game, userId);
             if (!player.IsTheirTurn)
             {
@@ -233,9 +307,9 @@ public sealed class GameService
         return messages;
     }
 
-    public IReadOnlyList<ClientMessage> CancelGameThatHasNotStarted(string connectionId, CancelGameModel model)
+    public void CancelGameThatHasNotStarted(string connectionId, CancelGameModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
+        ThrowIfMissing(model);
 
         lock (_lock)
         {
@@ -247,32 +321,26 @@ public sealed class GameService
             }
 
             var gameId = NormalizeRequired(model.GameId, "Game id is required");
-            PruneExpiredGamesIfDue();
 
-            if (!CancelWaitingGame(gameId, currentUserId) || !model.SendAwaitingGamesToAllClients)
+            if (_games.TryGetValue(gameId, out var game) &&
+                game.IsWaitingForSecondPlayer() &&
+                game.GetPlayerByUserId(currentUserId) is not null)
             {
-                return [];
+                RemoveGame(game, signalListChange: model.SendAwaitingGamesToAllClients);
             }
-
-            List<ClientMessage> messages = [];
-            AddGameListBroadcast(messages);
-            return messages;
         }
     }
 
-    /// <summary>The caller's game as they see it, or that they have none.</summary>
+    /// <summary>The game the caller has on screen as they see it, or that they have none.</summary>
     public IReadOnlyList<ClientMessage> GetInProgressGameStatus(string connectionId)
     {
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
-            var userConnections = _connections.GetConnectionsByKey(userId);
-            var game = FindInProgressGameForUser(userId);
-            return game is null
-                ? [BuildHasInProgressGameMessage(userConnections, hasInProgressGame: false)]
-                : [BuildGameStatusMessage(game, GetRequiredPlayer(game, userId), userConnections)];
+            return FindGameOnScreen(userId) is { } game
+                ? [BuildGameStatusMessage(game, GetRequiredPlayer(game, userId), [connectionId])]
+                : [BuildHasInProgressGameMessage(connectionId, hasInProgressGame: false)];
         }
     }
 
@@ -281,10 +349,8 @@ public sealed class GameService
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
-            var hasInProgressGame = FindInProgressGameForUser(userId) is not null;
-            return [BuildHasInProgressGameMessage(_connections.GetConnectionsByKey(userId), hasInProgressGame)];
+            return [BuildHasInProgressGameMessage(connectionId, FindInProgressGameForUser(userId) is not null)];
         }
     }
 
@@ -293,21 +359,39 @@ public sealed class GameService
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
-            return [BuildGameListMessageForUser(userId, _connections.GetConnectionsByKey(userId))];
+            return [BuildGameListMessageForUser(userId, connectionId)];
+        }
+    }
+
+    /// <summary>
+    /// The waiting game a shared link leads to, or null when there is none. The list is not enough
+    /// for that: it is capped, and it leaves out a game while its creator is away, which on a phone
+    /// is where sending somebody the link takes them.
+    /// </summary>
+    public GameListItem? GetWaitingGame(string connectionId, GameIdModel model)
+    {
+        ThrowIfMissing(model);
+
+        lock (_lock)
+        {
+            var userId = GetRequiredUserId(connectionId);
+            var gameId = NormalizeRequired(model.GameId, "Game id is required");
+
+            return _games.TryGetValue(gameId, out var game) && game.IsWaitingForSecondPlayer()
+                ? BuildGameListItem(game, includeUserId: IsCreatedBy(game, userId))
+                : null;
         }
     }
 
     public IReadOnlyList<ClientMessage> SendChatMessage(string connectionId, ChatLineSentByClientModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
+        ThrowIfMissing(model);
         var messageText = Truncate(NormalizeRequired(model.Message, "Message is required"), MaxChatMessageLength);
 
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
             var game = GetRequiredGameForUser(model.GameId, userId);
             var player = GetRequiredPlayer(game, userId);
@@ -321,13 +405,19 @@ public sealed class GameService
 
     public IReadOnlyList<ClientMessage> ExitGame(string connectionId, GameIdModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
+        ThrowIfMissing(model);
         List<ClientMessage> messages = [];
 
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
+
+            // It may have expired, or made room for another, with its result still on screen. The
+            // player is out of it already, and an error would leave them an exit that never works.
+            if (!_games.ContainsKey(NormalizeRequired(model.GameId, "Game id is required")))
+            {
+                return [];
+            }
 
             var game = GetRequiredGameForUser(model.GameId, userId);
             var playerWhoLeft = GetRequiredPlayer(game, userId);
@@ -357,7 +447,6 @@ public sealed class GameService
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
             var game = GetRequiredInProgressGame(userId);
             var playerWhoSurrenders = GetRequiredPlayer(game, userId);
@@ -375,13 +464,12 @@ public sealed class GameService
 
     public IReadOnlyList<ClientMessage> PlayerWantsToRematch(string connectionId, GameIdModel model)
     {
-        ArgumentNullException.ThrowIfNull(model);
+        ThrowIfMissing(model);
         List<ClientMessage> messages = [];
 
         lock (_lock)
         {
             var userId = GetRequiredUserId(connectionId);
-            PruneExpiredGamesIfDue();
 
             var game = GetRequiredGameForUser(model.GameId, userId);
             if (!game.IsGameOver())
@@ -397,6 +485,20 @@ public sealed class GameService
             var playerWhoWantsToRematch = GetRequiredPlayer(game, userId);
             var opponentPlayer = game.GetOpponentPlayer(playerWhoWantsToRematch) ?? throw new HubException("Opponent does not exist");
 
+            // Once the rematch has started it is the game both are playing, and asking again is harmless.
+            if (game.RematchGameId is null)
+            {
+                if (FindInProgressGameForUser(userId) is not null)
+                {
+                    throw new HubException("You are already playing another game");
+                }
+
+                if (FindInProgressGameForUser(opponentPlayer.UserId) is not null)
+                {
+                    throw new HubException("Opponent is playing another game");
+                }
+            }
+
             if (!playerWhoWantsToRematch.WantsToRematch)
             {
                 game.PlayerWantsToRematch(playerWhoWantsToRematch);
@@ -408,13 +510,18 @@ public sealed class GameService
 
             if (game.IsReadyForRematch() && game.RematchGameId is null)
             {
-                // Teams swap on a rematch, and the mouse moves first as always.
+                CancelWaitingGameCreatedBy(userId);
+                CancelWaitingGameCreatedBy(opponentPlayer.UserId);
+
+                // Teams swap on a rematch, and the mouse moves first as always. There is always room
+                // for it: the game it follows is over, so at worst that one makes way.
                 var rematchGame = AddNewGame(gamePassword: null);
                 rematchGame.SetFirstPlayer(GetOppositeTeam(playerWhoWantsToRematch.TeamId), playerWhoWantsToRematch.Name, playerWhoWantsToRematch.UserId);
                 rematchGame.SetSecondPlayer(opponentPlayer.Name, opponentPlayer.UserId);
                 rematchGame.Start();
+                _latestGames[userId] = rematchGame;
+                _latestGames[opponentPlayer.UserId] = rematchGame;
                 game.RematchGameId = rematchGame.Id;
-                EvictExcessGames();
 
                 AddGameStatusForAllPlayers(messages, rematchGame);
             }
@@ -423,8 +530,67 @@ public sealed class GameService
         return messages;
     }
 
+    /// <summary>
+    /// The waiting games, for every connection that may be showing them. Built from the state at the
+    /// time of the call, so it covers every change signalled before it.
+    /// </summary>
+    /// <remarks>
+    /// Each creator's connections get their own copy in which their own game carries their user id,
+    /// which is how the UI recognises it; everyone else gets the list with every user id blank.
+    /// Nobody gets it during a game: they cannot see it, on a slow network it would hold up their
+    /// opponent's next move, and the UI asks for it when they come back to it.
+    /// </remarks>
+    public IReadOnlyList<ClientMessage> BuildGameListBroadcast()
+    {
+        List<ClientMessage> messages = [];
+        List<string> connectionsToLeaveOut = [];
+        GameListItem[] publicList;
+
+        lock (_lock)
+        {
+            foreach (var game in _games.Values)
+            {
+                if (game.IsGameInProgress())
+                {
+                    connectionsToLeaveOut.AddRange(GetConnectionsOfPlayers(game));
+                }
+            }
+
+            var waitingGames = GetWaitingGamesNewestFirst();
+            publicList = new GameListItem[waitingGames.Count];
+            for (var i = 0; i < publicList.Length; i++)
+            {
+                publicList[i] = BuildGameListItem(waitingGames[i], includeUserId: false);
+            }
+
+            for (var i = 0; i < publicList.Length; i++)
+            {
+                var creatorId = waitingGames[i].Players[0].UserId;
+                var creatorConnections = _connections.GetConnectionsByKey(creatorId);
+                var creatorList = (GameListItem[])publicList.Clone();
+                creatorList[i] = publicList[i] with { UserId = creatorId };
+
+                messages.Add(ClientMessage.To(creatorConnections, ClientMethodNames.GameList, new GameListMessage(creatorList)));
+                connectionsToLeaveOut.AddRange(creatorConnections);
+            }
+        }
+
+        // SignalR looks up every connection to the server in this list, so it has to be one that is
+        // searched by hash. The keys of a dictionary are.
+        var leftOut = new OrderedDictionary<string, bool>(connectionsToLeaveOut.Count, StringComparer.Ordinal);
+        foreach (var connectionId in connectionsToLeaveOut)
+        {
+            leftOut[connectionId] = true;
+        }
+
+        messages.Add(ClientMessage.ToAllExcept(leftOut.Keys, ClientMethodNames.GameList, new GameListMessage(publicList)));
+        return messages;
+    }
+
     private GameModel AddNewGame(string? gamePassword)
     {
+        MakeRoomForNewGame();
+
         string gameId;
         do
         {
@@ -437,25 +603,20 @@ public sealed class GameService
         return game;
     }
 
-    /// <summary>
-    /// The user's game in progress. A user can end up in two (by joining a game while their own
-    /// waits for an opponent, which then starts too), so the most recently started one wins: it is
-    /// the one they are looking at.
-    /// </summary>
     private GameModel? FindInProgressGameForUser(string userId)
     {
-        GameModel? result = null;
-        foreach (var game in _games.Values)
-        {
-            if (game.IsGameInProgress() &&
-                game.GetPlayerByUserId(userId) is not null &&
-                (result is null || game.StartedTimestamp > result.StartedTimestamp))
-            {
-                result = game;
-            }
-        }
+        return _latestGames.TryGetValue(userId, out var game) && game.IsGameInProgress() ? game : null;
+    }
 
-        return result;
+    /// <summary>
+    /// The game the user has on screen: the one they are playing or, once it is over, the same one
+    /// for as long as both players can still agree on a rematch there.
+    /// </summary>
+    private GameModel? FindGameOnScreen(string userId)
+    {
+        return _latestGames.TryGetValue(userId, out var game) && !game.IsWaitingForSecondPlayer() && !game.HasAnyPlayerLeft()
+            ? game
+            : null;
     }
 
     private GameModel GetRequiredInProgressGame(string userId)
@@ -484,9 +645,48 @@ public sealed class GameService
 
     private bool HasWaitingGameCreatedBy(string userId)
     {
-        foreach (var game in _games.Values)
+        return _latestGames.TryGetValue(userId, out var game) && game.IsWaitingForSecondPlayer();
+    }
+
+    private void CancelWaitingGameCreatedBy(string userId)
+    {
+        if (_latestGames.TryGetValue(userId, out var game) && game.IsWaitingForSecondPlayer())
         {
-            if (game.IsWaitingForSecondPlayer() && game.GetPlayerByUserId(userId) is not null)
+            RemoveGame(game);
+        }
+    }
+
+    private void RemoveGame(GameModel game, bool signalListChange = true)
+    {
+        _games.Remove(game.Id);
+
+        for (var i = 0; i < game.Players.Count; i++)
+        {
+            // Once the user has a newer game, the entry is that one's.
+            var userId = game.Players[i].UserId;
+            if (_latestGames.TryGetValue(userId, out var latestGame) && ReferenceEquals(latestGame, game))
+            {
+                _latestGames.Remove(userId);
+            }
+        }
+
+        if (signalListChange && game.IsWaitingForSecondPlayer())
+        {
+            SignalGameListChange();
+        }
+    }
+
+    private void SignalGameListChange()
+    {
+        _gameListVersion++;
+        _gameListChanges.Writer.TryWrite(true);
+    }
+
+    private bool HasConnectedPlayer(GameModel game)
+    {
+        for (var i = 0; i < game.Players.Count; i++)
+        {
+            if (_connections.HasConnections(game.Players[i].UserId))
             {
                 return true;
             }
@@ -495,46 +695,19 @@ public sealed class GameService
         return false;
     }
 
-    private bool CancelWaitingGamesCreatedBy(string userId)
+    private void PruneExpiredGames()
     {
-        var removed = false;
-
-        // Removing while enumerating is safe for Dictionary since .NET Core 3.0.
-        foreach (var (gameId, game) in _games)
+        lock (_lock)
         {
-            if (game.IsWaitingForSecondPlayer() && game.GetPlayerByUserId(userId) is not null)
+            var now = _timeProvider.GetTimestamp();
+
+            // Removing while enumerating is safe for Dictionary since .NET Core 3.0.
+            foreach (var game in _games.Values)
             {
-                _games.Remove(gameId);
-                removed = true;
-            }
-        }
-
-        return removed;
-    }
-
-    private bool CancelWaitingGame(string gameId, string userId)
-    {
-        return _games.TryGetValue(gameId, out var game) &&
-               game.IsWaitingForSecondPlayer() &&
-               game.GetPlayerByUserId(userId) is not null &&
-               _games.Remove(gameId);
-    }
-
-    private void PruneExpiredGamesIfDue()
-    {
-        var now = _timeProvider.GetTimestamp();
-        if (now < _nextPruneTimestamp)
-        {
-            return;
-        }
-
-        _nextPruneTimestamp = now + _pruneIntervalTicks;
-
-        foreach (var (gameId, game) in _games)
-        {
-            if (IsExpired(game, now))
-            {
-                _games.Remove(gameId);
+                if (IsExpired(game, now))
+                {
+                    RemoveGame(game);
+                }
             }
         }
     }
@@ -543,37 +716,35 @@ public sealed class GameService
     {
         return (game.IsWaitingForSecondPlayer() && _timeProvider.GetElapsedTime(game.CreatedTimestamp, now) > WaitingGameLifetime) ||
                (game.FinishedTimestamp is { } finished && _timeProvider.GetElapsedTime(finished, now) > FinishedGameLifetime) ||
-               (game.IsGameInProgress() && _timeProvider.GetElapsedTime(game.LastActivityTimestamp, now) > InactiveGameLifetime);
+               (game.IsGameInProgress() && _timeProvider.GetElapsedTime(game.LastActivityTimestamp, now) > InactiveGameLifetime) ||
+               // The last player to leave is the game's last activity, so this counts from there.
+               (!game.IsGameOver() && _timeProvider.GetElapsedTime(game.LastActivityTimestamp, now) > AbandonedGameLifetime && !HasConnectedPlayer(game));
     }
 
     /// <summary>
-    /// Keeps memory bounded whatever clients do: past the cap, the least recently active games that
-    /// are not being played go first. A game in progress is never evicted.
+    /// Keeps memory bounded whatever clients do. In a full store, the least recently active game
+    /// that is over or has no player connected makes way. When every game has somebody in it, the
+    /// new one is refused: dropping any of them, the new one included, would leave a player waiting
+    /// in a game that no longer exists.
     /// </summary>
-    private void EvictExcessGames()
+    private void MakeRoomForNewGame()
     {
-        var excessGameCount = _games.Count - MaxStoredGames;
-        if (excessGameCount <= 0)
+        if (_games.Count < MaxStoredGames)
         {
             return;
         }
 
-        List<GameModel> removableGames = [with(capacity: _games.Count)];
+        GameModel? leastRecentlyActive = null;
         foreach (var game in _games.Values)
         {
-            if (!game.IsGameInProgress())
+            if ((leastRecentlyActive is null || game.LastActivityTimestamp < leastRecentlyActive.LastActivityTimestamp) &&
+                (game.IsGameOver() || !HasConnectedPlayer(game)))
             {
-                removableGames.Add(game);
+                leastRecentlyActive = game;
             }
         }
 
-        removableGames.Sort(static (left, right) => left.LastActivityTimestamp.CompareTo(right.LastActivityTimestamp));
-
-        var removeCount = Math.Min(excessGameCount, removableGames.Count);
-        for (var i = 0; i < removeCount; i++)
-        {
-            _games.Remove(removableGames[i].Id);
-        }
+        RemoveGame(leastRecentlyActive ?? throw new HubException("The server is full, try again later"));
     }
 
     private void AddGameStatusForAllPlayers(List<ClientMessage> messages, GameModel game)
@@ -597,10 +768,10 @@ public sealed class GameService
             new GameStatusMessage(new GameStatusForPlayerModel(game.Id, game.CreatePlayerSnapshots(), game.IndexOfPlayer(player))));
     }
 
-    private static ClientMessage BuildHasInProgressGameMessage(string[] connectionIds, bool hasInProgressGame)
+    private static ClientMessage BuildHasInProgressGameMessage(string connectionId, bool hasInProgressGame)
     {
         return ClientMessage.To(
-            connectionIds,
+            [connectionId],
             ClientMethodNames.HasInProgressGame,
             hasInProgressGame ? PlayerHasInProgressGameMessage.Yes : PlayerHasInProgressGameMessage.No);
     }
@@ -621,50 +792,7 @@ public sealed class GameService
         }
     }
 
-    /// <summary>
-    /// The waiting games, pushed to every connection. Each creator's connections get their own
-    /// copy in which their own game carries their user id, which is how the UI recognises it;
-    /// everyone else gets the list with every user id blank.
-    /// </summary>
-    private void AddGameListBroadcast(List<ClientMessage> messages)
-    {
-        var waitingGames = GetWaitingGamesNewestFirst();
-        var publicList = new GameListItem[waitingGames.Count];
-        for (var i = 0; i < publicList.Length; i++)
-        {
-            publicList[i] = BuildGameListItem(waitingGames[i], includeUserId: false);
-        }
-
-        List<string>? creatorConnectionIds = null;
-        HashSet<string>? creatorsServed = null;
-        foreach (var game in waitingGames)
-        {
-            var creatorId = game.Players[0].UserId;
-            if (!(creatorsServed ??= [with(StringComparer.Ordinal)]).Add(creatorId))
-            {
-                continue;
-            }
-
-            var creatorConnections = _connections.GetConnectionsByKey(creatorId);
-            if (creatorConnections.Length == 0)
-            {
-                continue;
-            }
-
-            (creatorConnectionIds ??= []).AddRange(creatorConnections);
-            messages.Add(ClientMessage.To(
-                creatorConnections,
-                ClientMethodNames.GameList,
-                new GameListMessage(BuildGameListForUser(creatorId, waitingGames, publicList))));
-        }
-
-        messages.Add(ClientMessage.ToAllExcept(
-            (IReadOnlyList<string>?)creatorConnectionIds ?? [],
-            ClientMethodNames.GameList,
-            new GameListMessage(publicList)));
-    }
-
-    private ClientMessage BuildGameListMessageForUser(string userId, string[] connectionIds)
+    private ClientMessage BuildGameListMessageForUser(string userId, string connectionId)
     {
         var waitingGames = GetWaitingGamesNewestFirst();
         var gameList = new GameListItem[waitingGames.Count];
@@ -674,31 +802,19 @@ public sealed class GameService
             gameList[i] = BuildGameListItem(game, includeUserId: IsCreatedBy(game, userId));
         }
 
-        return ClientMessage.To(connectionIds, ClientMethodNames.GameList, new GameListMessage(gameList));
+        return ClientMessage.To([connectionId], ClientMethodNames.GameList, new GameListMessage(gameList));
     }
 
-    /// <summary>The public list with the user's own games swapped for copies that carry their id.</summary>
-    private static GameListItem[] BuildGameListForUser(string userId, List<GameModel> waitingGames, GameListItem[] publicList)
-    {
-        var gameList = (GameListItem[])publicList.Clone();
-        for (var i = 0; i < gameList.Length; i++)
-        {
-            if (IsCreatedBy(waitingGames[i], userId))
-            {
-                gameList[i] = gameList[i] with { UserId = userId };
-            }
-        }
-
-        return gameList;
-    }
-
-    /// <summary>The newest <see cref="MaxListedGames"/> games waiting for an opponent, newest first.</summary>
+    /// <summary>
+    /// The newest <see cref="MaxListedGames"/> games waiting for an opponent, newest first. Without
+    /// those whose creator is not connected: a stranger who joined one would be left to wait in turn.
+    /// </summary>
     private List<GameModel> GetWaitingGamesNewestFirst()
     {
         List<GameModel> waitingGames = [];
         foreach (var game in _games.Values)
         {
-            if (game.IsWaitingForSecondPlayer())
+            if (game.IsWaitingForSecondPlayer() && HasConnectedPlayer(game))
             {
                 waitingGames.Add(game);
             }
@@ -739,6 +855,18 @@ public sealed class GameService
         }
 
         return [.. _connections.GetConnectionsByKey(players[0].UserId), .. _connections.GetConnectionsByKey(players[1].UserId)];
+    }
+
+    /// <summary>
+    /// A client can send null for any argument. That is its mistake, not a failure of the server, so
+    /// it is answered like a rule violation instead of being logged as an error.
+    /// </summary>
+    private static void ThrowIfMissing(object? model)
+    {
+        if (model is null)
+        {
+            throw new HubException("Request is required");
+        }
     }
 
     private static string NormalizeRequired(string? value, string message)

@@ -171,12 +171,23 @@ if grep -qF "$CATS_USER" "$WORK_DIR/mouse.log"; then
 fi
 pass "CreateGame, with the creator's id kept from everyone else"
 
+invoke mouse GetWaitingGame "[{\"gameId\":\"$GAME_ID\"}]"
+grep -qF "\"result\":{\"gameId\":\"$GAME_ID\",\"userId\":\"\"" <<<"$LAST_RESULT" || fail "GetWaitingGame did not find the game: $LAST_RESULT"
+invoke mouse GetWaitingGame '[{"gameId":"nope"}]'
+grep -qF '"result":null' <<<"$LAST_RESULT" || fail "GetWaitingGame found a game that does not exist: $LAST_RESULT"
+pass "GetWaitingGame"
+
 clear_received cats mouse
 invoke mouse JoinGame "[{\"gameId\":\"$GAME_ID\",\"userName\":\"Smoke mouse\"}]"
 expect mouse '"target":"GameStart"' "GameStart"
 expect mouse '"myPlayerIndex":1' "its own game status"
 expect cats '"myPlayerIndex":0' "its own game status"
-if grep -qE "$CATS_USER|$MOUSE_USER" "$WORK_DIR/cats.log" "$WORK_DIR/mouse.log"; then
+# Nobody may receive the other's id, whatever the message. Their own can still turn up here, in the
+# creator's copy of the game list, which is pushed in the background; never in a game status, though.
+if grep -qF "$MOUSE_USER" "$WORK_DIR/cats.log" || grep -qF "$CATS_USER" "$WORK_DIR/mouse.log"; then
+  fail "a player received the other's user id"
+fi
+if grep -hF '"target":"GameStatus"' "$WORK_DIR/cats.log" "$WORK_DIR/mouse.log" | grep -E "$CATS_USER|$MOUSE_USER" > /dev/null; then
   fail "a game status carried a user id"
 fi
 pass "JoinGame"
@@ -229,7 +240,10 @@ invoke cats CancelGameThatHasNotStarted "[{\"gameId\":\"$SECOND_GAME_ID\",\"user
 clear_received mouse
 invoke mouse SendGamesAwaitingForSecondPlayerToCallerAsync '[]'
 expect mouse '"target":"GameList"' "the game list"
-if grep -qF "\"gameId\":\"$SECOND_GAME_ID\"" "$WORK_DIR/mouse.log"; then
+# Changes are pushed to everyone in the background, so a list from before the cancellation may only
+# have been collected now. The answer to this call comes after it: the last list is what counts.
+LATEST_LIST="$(grep -F '"target":"GameList"' "$WORK_DIR/mouse.log" | tail -n 1)"
+if grep -qF "\"gameId\":\"$SECOND_GAME_ID\"" <<<"$LATEST_LIST"; then
   fail "a cancelled game is still listed"
 fi
 pass "password-protected game, CancelGameThatHasNotStarted, SendGamesAwaitingForSecondPlayerToCallerAsync"

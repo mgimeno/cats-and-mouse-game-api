@@ -30,6 +30,7 @@ public sealed class ConnectionMappingTests
         Assert.NotNull(result);
         Assert.Equal("user-1", result.Key);
         Assert.True(result.HasOtherActiveConnections);
+        Assert.True(mapping.HasConnections("user-1"));
         Assert.Equal(["connection-2"], mapping.GetConnectionsByKey("user-1"));
     }
 
@@ -45,6 +46,7 @@ public sealed class ConnectionMappingTests
         Assert.Equal("user-1", result.Key);
         Assert.False(result.HasOtherActiveConnections);
         Assert.Empty(mapping.GetConnectionsByKey("user-1"));
+        Assert.False(mapping.HasConnections("user-1"));
         Assert.Null(mapping.GetKeyByConnection("connection-1"));
     }
 

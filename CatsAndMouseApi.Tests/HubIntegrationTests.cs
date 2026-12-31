@@ -1,14 +1,20 @@
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading.Channels;
 using CatsAndMouseApi.Enums;
 using CatsAndMouseApi.Models;
 using CatsAndMouseApi.Models.MessagesToClient;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace CatsAndMouseApi.Tests;
 
@@ -98,9 +104,9 @@ public sealed class HubIntegrationTests(WebApplicationFactory<Program> factory) 
             "Move", new MoveFigureModel { FigureId = 0, RowIndex = 5, ColumnIndex = 2 }, cancellationToken));
         Assert.Contains("It's not your turn", error.Message, StringComparison.Ordinal);
 
-        await cats.Connection.InvokeAsync("SendChatMessage", new ChatLineSentByClientModel { GameId = gameId, Message = "  good luck  " }, cancellationToken);
+        await cats.Connection.InvokeAsync("SendChatMessage", new ChatLineSentByClientModel { GameId = gameId, Message = "  ¡Suerte, ratón! 🐭  " }, cancellationToken);
         var chat = await mouse.NextAsync("ChatMessage");
-        Assert.Equal("good luck", chat.GetProperty("chatLine").GetProperty("message").GetString());
+        Assert.Equal("¡Suerte, ratón! 🐭", chat.GetProperty("chatLine").GetProperty("message").GetString());
         Assert.Equal((int)MessageToClientTypeEnum.ChatMessage, chat.GetProperty("typeId").GetInt32());
 
         await mouse.Connection.InvokeAsync("Surrender", cancellationToken);
@@ -121,6 +127,36 @@ public sealed class HubIntegrationTests(WebApplicationFactory<Program> factory) 
         Assert.True((await catsAgain.NextAsync("HasInProgressGame")).GetProperty("hasInProgressGame").GetBoolean());
 
         await cats.Connection.InvokeAsync("Ping", cancellationToken);
+    }
+
+    [Fact]
+    public async Task Rule_violation_reaches_the_caller_and_stays_out_of_the_log()
+    {
+        var logs = new RecordingLoggerProvider();
+        await using var app = factory.WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.AddProvider(logs)));
+        await using var client = await HubClient.ConnectAsync(app.Server, TestContext.Current.CancellationToken);
+
+        var error = await Assert.ThrowsAsync<HubException>(() => client.Connection.InvokeAsync("Surrender", TestContext.Current.CancellationToken));
+
+        Assert.Contains("Connection is not registered", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(logs.Entries, entry => entry.Level >= LogLevel.Warning);
+    }
+
+    [Fact]
+    public void Pushed_messages_are_serialized_by_the_generated_fast_path()
+    {
+        var options = factory.Services.GetRequiredService<IOptions<JsonHubProtocolOptions>>().Value.PayloadSerializerOptions;
+        options.MakeReadOnly();
+
+        // Internal, but nothing public tells: with one option too many the serializer falls back to
+        // the slower path without a word, as it did here until the encoder was cleared.
+        var usesFastPath = typeof(JsonTypeInfo).GetProperty("CanUseSerializeHandler", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(usesFastPath);
+
+        foreach (var type in typeof(IMessageToClient).Assembly.GetTypes().Where(type => type.IsClass && typeof(IMessageToClient).IsAssignableFrom(type)))
+        {
+            Assert.True((bool)usesFastPath.GetValue(options.GetTypeInfo(type))!, type.Name);
+        }
     }
 
     private sealed class HubClient : IAsyncDisposable

@@ -11,8 +11,9 @@ namespace CatsAndMouseApi.Serialization;
 /// the tests check the list against the hub.
 /// </summary>
 /// <remarks>
-/// The options match the SignalR JSON protocol's own defaults (camelCase, case-insensitive reads),
-/// which lets the serializer take the generated fast path instead of walking metadata.
+/// The options match the SignalR JSON protocol's own defaults (camelCase, case-insensitive reads).
+/// With the protocol's encoder cleared in Program, the one default that has no equivalent here, the
+/// serializer takes the generated fast path instead of walking metadata.
 /// </remarks>
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,

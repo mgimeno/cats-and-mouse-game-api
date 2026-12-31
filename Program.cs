@@ -72,6 +72,7 @@ builder.Services.AddCors(options =>
 
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameService>();
+builder.Services.AddHostedService<GameListBroadcaster>();
 
 if (builder.Environment.IsDevelopment())
 {
@@ -89,6 +90,11 @@ if (builder.Environment.IsDevelopment())
     });
 }
 
+// SignalR's own log of what hub methods throw. It takes a rule violation for a server error, so
+// HubExceptionUnwrappingFilter logs the real ones in its place.
+builder.Logging.AddFilter("Microsoft.AspNetCore.SignalR.Internal.DefaultHubDispatcher", LogLevel.None);
+builder.Services.AddSingleton<HubExceptionUnwrappingFilter>();
+
 builder.Services.AddSignalR(options =>
 {
     // Browsers throttle timers in a backgrounded tab to roughly one tick per minute,
@@ -100,12 +106,17 @@ builder.Services.AddSignalR(options =>
     options.KeepAliveInterval = TimeSpan.FromSeconds(15);
     options.MaximumReceiveMessageSize = 16 * 1024;
     options.EnableDetailedErrors = builder.Environment.IsDevelopment();
-    options.AddFilter(new HubExceptionUnwrappingFilter());
+    options.AddFilter<HubExceptionUnwrappingFilter>();
 })
     .AddJsonProtocol(options =>
     {
         // Source-generated metadata only: no reflection, which Native AOT does not have anyway.
         options.PayloadSerializerOptions.TypeInfoResolverChain.Insert(0, GameJsonSerializerContext.Default);
+
+        // SignalR sets a relaxed encoder here, and with any encoder set the serializer passes over
+        // the generated fast path and walks the metadata for every message. Nothing changes on the
+        // wire: the text is encoded by the protocol's own writer.
+        options.PayloadSerializerOptions.Encoder = null;
     });
 
 var app = builder.Build();
