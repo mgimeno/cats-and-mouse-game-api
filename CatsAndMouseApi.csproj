@@ -63,8 +63,9 @@
 
   <!-- The runtime is compiled into the executable, so nothing on the server can report its
        version. This writes it next to the executable in the same "<framework> <version>" form as
-       the dotnet list-runtimes command prints, which is what raspberry/check-for-package-updates.sh
-       reads to flag a release that needs a redeploy for a runtime patch. -->
+       the dotnet list-runtimes command prints, which is what
+       raspberry/packages/check-for-package-updates.sh reads to flag a release that needs a redeploy
+       for a runtime patch. -->
   <Target Name="WriteDotNetRuntimeVersions" AfterTargets="Publish" Condition="'$(PublishAot)' == 'true' and '$(RuntimeIdentifier)' != ''">
     <ItemGroup>
       <_DotNetRuntimeVersionLine Include="@(ResolvedRuntimePack->'%(FrameworkName) %(NuGetPackageVersion)')" />

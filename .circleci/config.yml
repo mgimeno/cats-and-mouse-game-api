@@ -262,7 +262,7 @@ jobs:
             ssh pi "set -e
               case \"\$(systemctl show kestrel-CATS_AND_MOUSE_API -p ExecStart --value)\" in
                 *'argv[]=$LIVE_DIR/CatsAndMouseApi ;'*) ;;
-                *) echo 'kestrel-CATS_AND_MOUSE_API does not start $LIVE_DIR/CatsAndMouseApi. Install kestrel/kestrel-CATS_AND_MOUSE_API.service from the raspberry repository first. Nothing was changed.' >&2
+                *) echo 'kestrel-CATS_AND_MOUSE_API does not start $LIVE_DIR/CatsAndMouseApi. Install apps/kestrel/kestrel-CATS_AND_MOUSE_API.service from the raspberry repository first. Nothing was changed.' >&2
                    exit 1 ;;
               esac
               sh '${SERVER_BASE_FOLDER}scripts/stop-cats-and-mouse-api.sh'
